@@ -19,6 +19,7 @@ CLONES = {
     "ooSignkhmer": "ooSignkhmer.full",  # ោ (U+17C4) → clone
     "uni17C5": "uni17C5.full",          # ៅ (U+17C5) → clone
 }
+EMPTY_GLYPH = "khmer.vowel.empty"
 
 
 def _create_glyph(font, name, clone_from=None):
@@ -43,101 +44,162 @@ def _create_glyph(font, name, clone_from=None):
         font["hmtx"].metrics[name] = (0, 0)
 
 
-def _extend_coverage(cov, clones):
-    """Add clone glyph(s) to a Coverage table wherever their originals appear."""
-    if cov is None or not hasattr(cov, "glyphs"):
-        return 0
-    added = 0
-    for orig, clone in clones.items():
-        if orig in cov.glyphs and clone not in cov.glyphs:
-            cov.glyphs.append(clone)
-            added += 1
-    return added
+def _make_coverage(font, glyphs):
+    cov = otTables.Coverage()
+    cov.glyphs = sorted(set(glyphs), key=font.getGlyphID)
+    return cov
 
 
-def _extend_class_def(class_def, clones):
-    """Copy ClassDef entries from original glyphs to their clones."""
-    if class_def is None or not hasattr(class_def, "classDefs"):
-        return 0
-    added = 0
-    for orig, clone in clones.items():
-        if orig in class_def.classDefs and clone not in class_def.classDefs:
-            class_def.classDefs[clone] = class_def.classDefs[orig]
-            added += 1
-    return added
+def _make_single_subst_lookup(mapping, lookup_flag=0):
+    sub = otTables.SingleSubst()
+    sub.mapping = dict(mapping)
+    lkp = otTables.Lookup()
+    lkp.LookupType = 1
+    lkp.LookupFlag = lookup_flag
+    lkp.SubTable = [sub]
+    lkp.SubTableCount = 1
+    return lkp
 
 
-def _propagate_clones_in_gsub(gsub_table, clones, skip_lookup_idx):
+def _make_chain_ctx_subtable(font, bt_lists, inp_lists, la_lists, subst_lookup_idx):
+    st = otTables.ChainContextSubst()
+    st.Format = 3
+    st.BacktrackCoverage = [_make_coverage(font, g) for g in bt_lists]
+    st.BacktrackGlyphCount = len(st.BacktrackCoverage)
+    st.InputCoverage = [_make_coverage(font, g) for g in inp_lists]
+    st.InputGlyphCount = len(st.InputCoverage)
+    st.LookAheadCoverage = [_make_coverage(font, g) for g in la_lists]
+    st.LookAheadGlyphCount = len(st.LookAheadCoverage)
+    rec = otTables.SubstLookupRecord()
+    rec.SequenceIndex = 0
+    rec.LookupListIndex = subst_lookup_idx
+    st.SubstLookupRecord = [rec]
+    st.SubstCount = 1
+    return st
+
+
+def _extract_vowel_ligature_maps(gsub_table):
     """
-    Update downstream GSUB lookups so that cloned glyphs participate in all
-    rules (psts, abvs, clig, ligatures, etc.) that originally matched the
-    uncloned vowels.
+    Read the existing Khmer consonant + ា (uni17B6) and consonant + ៅ (uni17C5)
+    ligature mappings from the font's GSUB LigatureSubst tables.
 
-    Without this:
-    - psts (ooSignkhmer -> uni17B6) never fires on ooSignkhmer.full
-    - abvs (រ៉ោ / វ៉ោ context) never matches ooSignkhmer.full
-    - clig (consonant + ា/ៅ ligatures, e.g. បា/បោ/បោះ/បៅ) never matches
-      ooSignkhmer.full or uni17C5.full, causing បោះ to render as េ+ប+ា+ះ
-      (visually identical to ហោះ).
+    Returns (aa_map, au_map) where:
+      aa_map: {consonant_glyph: consonant_aa_ligature_glyph}
+      au_map: {consonant_glyph: consonant_au_ligature_glyph}
     """
-    stats = {"single": 0, "multiple": 0, "ligature": 0, "context": 0}
-
-    for li, lkp in enumerate(gsub_table.LookupList.Lookup):
-        if li == skip_lookup_idx:
-            continue
+    aa_map = {}
+    au_map = {}
+    for lkp in gsub_table.LookupList.Lookup:
         for st in lkp.SubTable:
             real = st.ExtSubTable if lkp.LookupType == 7 else st
             ltype = real.LookupType if lkp.LookupType == 7 else lkp.LookupType
+            if ltype != 4:
+                continue
+            for first, ligs in real.ligatures.items():
+                for lig in ligs:
+                    if lig.Component == ["uni17B6"]:
+                        aa_map[first] = lig.LigGlyph
+                    elif lig.Component == ["uni17C5"]:
+                        au_map[first] = lig.LigGlyph
+    return aa_map, au_map
 
-            if ltype == 1:  # SingleSubst
-                for orig, clone in clones.items():
-                    if orig in real.mapping and clone not in real.mapping:
-                        # Avoid propagating if this is an already-existing ccmp clone lookup
-                        if real.mapping[orig] == clone:
-                            continue
-                        real.mapping[clone] = real.mapping[orig]
-                        stats["single"] += 1
 
-            elif ltype == 2:  # MultipleSubst
-                for orig, clone in clones.items():
-                    if orig in real.mapping and clone not in real.mapping:
-                        real.mapping[clone] = list(real.mapping[orig])
-                        stats["multiple"] += 1
+def _extend_abvs_oo_context(gsub_table):
+    """
+    Allow abvs contextual rules (e.g. រ៉ោ / វ៉ោ -> uni17C9.roLiga) to match
+    ooSignkhmer.full in their lookahead coverage. This is a SingleSubst on
+    the mark glyph, not a ligature, so it is safe on iOS CoreText.
+    """
+    updated = 0
+    for sr in gsub_table.ScriptList.ScriptRecord:
+        if sr.ScriptTag != "khmr" or not sr.Script.DefaultLangSys:
+            continue
+        for fi in sr.Script.DefaultLangSys.FeatureIndex:
+            feat = gsub_table.FeatureList.FeatureRecord[fi]
+            if feat.FeatureTag != "abvs":
+                continue
+            for li in feat.Feature.LookupListIndex:
+                lkp = gsub_table.LookupList.Lookup[li]
+                if lkp.LookupType != 6:
+                    continue
+                for st in lkp.SubTable:
+                    for cov in getattr(st, "LookAheadCoverage", []) or []:
+                        if "ooSignkhmer" in cov.glyphs and "ooSignkhmer.full" not in cov.glyphs:
+                            cov.glyphs.append("ooSignkhmer.full")
+                            updated += 1
+    return updated
 
-            elif ltype == 4:  # LigatureSubst
-                for first, ligs in list(real.ligatures.items()):
-                    existing_keys = {(tuple(l.Component), l.LigGlyph) for l in ligs}
-                    new_ligs = []
-                    for lig in ligs:
-                        for orig, clone in clones.items():
-                            if orig in lig.Component:
-                                new_comp = [clone if g == orig else g for g in lig.Component]
-                                key = (tuple(new_comp), lig.LigGlyph)
-                                if key not in existing_keys:
-                                    new_lig = otTables.Ligature()
-                                    new_lig.Component = new_comp
-                                    new_lig.CompCount = len(new_comp) + 1
-                                    new_lig.LigGlyph = lig.LigGlyph
-                                    new_ligs.append(new_lig)
-                                    existing_keys.add(key)
-                                    stats["ligature"] += 1
-                    ligs.extend(new_ligs)
-                    if first in clones and clones[first] not in real.ligatures:
-                        real.ligatures[clones[first]] = copy.deepcopy(ligs)
-                        stats["ligature"] += len(ligs)
 
-            elif ltype in (5, 6):  # ContextSubst / ChainContextSubst
-                for attr in ("Coverage", "BacktrackCoverage", "InputCoverage", "LookAheadCoverage"):
-                    val = getattr(real, attr, None)
-                    if isinstance(val, list):
-                        for cov in val:
-                            stats["context"] += _extend_coverage(cov, clones)
-                    elif val is not None:
-                        stats["context"] += _extend_coverage(val, clones)
-                for attr in ("ClassDef", "BacktrackClassDef", "InputClassDef", "LookAheadClassDef"):
-                    stats["context"] += _extend_class_def(getattr(real, attr, None), clones)
+def _add_non_ligature_clig_rules(font, gsub_table, aa_map, au_map):
+    """
+    Reproduce all consonant + ោ (ooSignkhmer.full) and consonant + ៅ (uni17C5.full)
+    ligature forms WITHOUT using LigatureSubst.
 
-    return stats
+    Why: On iOS CoreText, any LigatureSubst that merges a base consonant with
+    the right half of a split vowel (ោ U+17C4 / ៅ U+17C5) corrupts CoreText's
+    split-vowel tracking and turns the left half (េ) into tofu (□).
+
+    Instead, we use two ChainContextSubst + SingleSubst passes (1-to-1 glyph
+    count preserved, no ligature merge):
+      Pass 1 (IgnoreMarks): consonant before ooSignkhmer.full -> consonant+ា glyph
+                            consonant before uni17C5.full     -> consonant+ៅ glyph
+      Pass 2 (IgnoreMarks): ooSignkhmer.full after consonant+ា -> khmer.vowel.empty
+                            uni17C5.full     after consonant+ៅ -> khmer.vowel.empty
+    """
+    lookups = gsub_table.LookupList.Lookup
+
+    # Helper SingleSubst lookups (referenced by ChainContextSubst, not in FeatureList)
+    aa_sub_idx = len(lookups)
+    lookups.append(_make_single_subst_lookup(aa_map, lookup_flag=0))
+
+    au_sub_idx = len(lookups)
+    lookups.append(_make_single_subst_lookup(au_map, lookup_flag=0))
+
+    hide_sub_idx = len(lookups)
+    lookups.append(
+        _make_single_subst_lookup(
+            {"ooSignkhmer.full": EMPTY_GLYPH, "uni17C5.full": EMPTY_GLYPH},
+            lookup_flag=0,
+        )
+    )
+
+    # Pass 1: Replace consonant with its joined consonant+vowel glyph
+    pass1 = otTables.Lookup()
+    pass1.LookupType = 6
+    pass1.LookupFlag = 0x0008  # IgnoreMarks (skips ៉, ៊, below-base coengs, etc.)
+    pass1.SubTable = [
+        _make_chain_ctx_subtable(font, [], [aa_map.keys()], [["ooSignkhmer.full"]], aa_sub_idx),
+        _make_chain_ctx_subtable(font, [], [au_map.keys()], [["uni17C5.full"]], au_sub_idx),
+    ]
+    pass1.SubTableCount = len(pass1.SubTable)
+    pass1_idx = len(lookups)
+    lookups.append(pass1)
+
+    # Pass 2: Replace the now-redundant trailing vowel glyph with a 0-width empty glyph
+    pass2 = otTables.Lookup()
+    pass2.LookupType = 6
+    pass2.LookupFlag = 0x0008  # IgnoreMarks
+    pass2.SubTable = [
+        _make_chain_ctx_subtable(font, [set(aa_map.values())], [["ooSignkhmer.full"]], [], hide_sub_idx),
+        _make_chain_ctx_subtable(font, [set(au_map.values())], [["uni17C5.full"]], [], hide_sub_idx),
+    ]
+    pass2.SubTableCount = len(pass2.SubTable)
+    pass2_idx = len(lookups)
+    lookups.append(pass2)
+
+    gsub_table.LookupList.LookupCount = len(lookups)
+
+    # Append Pass 1 & Pass 2 to khmr clig feature
+    for sr in gsub_table.ScriptList.ScriptRecord:
+        if sr.ScriptTag == "khmr" and sr.Script.DefaultLangSys:
+            for fi in sr.Script.DefaultLangSys.FeatureIndex:
+                feat = gsub_table.FeatureList.FeatureRecord[fi]
+                if feat.FeatureTag == "clig":
+                    feat.Feature.LookupListIndex.extend([pass1_idx, pass2_idx])
+                    feat.Feature.LookupCount = len(feat.Feature.LookupListIndex)
+                    return pass1_idx, pass2_idx
+
+    return None, None
 
 
 def _find_existing_ccmp_clone_lookup(gsub_table, clones):
@@ -156,33 +218,37 @@ def _find_existing_ccmp_clone_lookup(gsub_table, clones):
     return None
 
 
+def _has_non_ligature_clig_rules(gsub_table):
+    """Check if Pass 2 (EMPTY_GLYPH substitution) is already present."""
+    for lkp in gsub_table.LookupList.Lookup:
+        if lkp.LookupType == 1:
+            for st in lkp.SubTable:
+                if st.mapping.get("ooSignkhmer.full") == EMPTY_GLYPH:
+                    return True
+    return False
+
+
 def fix_font(input_path, output_path):
     print(f"\nProcessing: {input_path}")
     font = TTFont(input_path)
     gsub = font["GSUB"]
 
-    # Step 1: Clone the two broken vowel glyphs
+    # Step 1: Clone the two broken vowel glyphs + create 0-width empty glyph
     # ooSignkhmer = font's glyph name for ោ (U+17C4)
     # uni17C5 = font's glyph name for ៅ (U+17C5)
-    print("  [1] Cloning broken vowel glyphs...")
+    print("  [1] Cloning broken vowel glyphs & creating empty helper glyph...")
     for orig, clone in CLONES.items():
         _create_glyph(font, clone, orig)
+    _create_glyph(font, EMPTY_GLYPH, clone_from=None)
 
     # Step 2: ccmp SingleSubst — replace broken vowels with clones
-    # CoreText won't decompose the clones (different glyph IDs)
+    # Keeps them out of psts & LigatureSubst so iOS CoreText never corrupts េ into tofu
     print("  [2] Ensuring ccmp substitution...")
     lookup_idx = _find_existing_ccmp_clone_lookup(gsub.table, CLONES)
     if lookup_idx is not None:
         print(f"    Existing ccmp lookup {lookup_idx} found (reusing)")
     else:
-        single_sub = otTables.SingleSubst()
-        single_sub.mapping = dict(CLONES)
-        lookup = otTables.Lookup()
-        lookup.LookupType = 1
-        lookup.LookupFlag = 0
-        lookup.SubTable = [single_sub]
-        lookup.SubTableCount = 1
-
+        lookup = _make_single_subst_lookup(CLONES, lookup_flag=0)
         lookup_idx = len(gsub.table.LookupList.Lookup)
         gsub.table.LookupList.Lookup.append(lookup)
         gsub.table.LookupList.LookupCount = len(gsub.table.LookupList.Lookup)
@@ -199,13 +265,22 @@ def fix_font(input_path, output_path):
                             print(f"    Added ccmp lookup {lookup_idx}")
                             break
 
-    # Step 3: Propagate clones into all downstream GSUB lookups (psts, abvs, clig, ligatures)
-    print("  [3] Propagating clones into downstream GSUB lookups...")
-    stats = _propagate_clones_in_gsub(gsub.table, CLONES, skip_lookup_idx=lookup_idx)
-    print(
-        f"    Updated rules — single: {stats['single']}, multiple: {stats['multiple']}, "
-        f"ligature: {stats['ligature']}, context: {stats['context']}"
-    )
+    # Step 3: Update abvs lookahead for រ៉ោ / វ៉ោ
+    abvs_updated = _extend_abvs_oo_context(gsub.table)
+    print(f"  [3] Updated abvs lookahead rules: {abvs_updated}")
+
+    # Step 4: Add non-ligature clig contextual SingleSubst rules for all 50 consonants
+    # (fixes បោ/បោះ/បៅ and all other consonant+ោ/ៅ forms without triggering CoreText tofu)
+    print("  [4] Adding non-ligature clig contextual SingleSubst rules...")
+    if _has_non_ligature_clig_rules(gsub.table):
+        print("    Already present (skipping)")
+    else:
+        aa_map, au_map = _extract_vowel_ligature_maps(gsub.table)
+        p1, p2 = _add_non_ligature_clig_rules(font, gsub.table, aa_map, au_map)
+        print(
+            f"    Added clig lookups {p1} & {p2} "
+            f"(consonant+ោ: {len(aa_map)}, consonant+ៅ: {len(au_map)})"
+        )
 
     # Save
     print(f"  Saving to {output_path}...")
