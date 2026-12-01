@@ -19,23 +19,26 @@ Other two-part vowels like **ៀ** (U+17C0) and **ឿ** (U+17BF) render correctl
 
 ## Root Cause
 
-iOS CoreText's Khmer shaper internally decomposes the vowel glyphs for ោ (U+17C4) and ៅ (U+17C5) into left + right components. The left-part glyph it generates renders as tofu.
+On iOS, CoreText's Khmer shaper decomposes two-part vowels **ោ** (U+17C4) and **ៅ** (U+17C5) into left (`េ`) and right components. When an OpenType `LigatureSubst` lookup merges a base consonant with the right half of a split vowel, it corrupts CoreText's split-vowel tracking and turns the left half (`េ`) into tofu (`□`).
 
-The working vowels for ៀ (U+17C0) and ឿ (U+17BF) are not decomposed by CoreText — they already contain both visual parts in a single glyph outline.
-
-On HarfBuzz (Android/web/desktop), the decomposition is handled correctly by the shaping engine, so there is no issue.
+The working vowels **ៀ** (U+17C0) and **ឿ** (U+17BF) do not trigger this issue. On HarfBuzz (Android/web/desktop), shaping is handled correctly without any problem.
 
 ## The Fix
 
-**Bypass CoreText's broken decomposition** by substituting the two problematic glyphs with clones via the `ccmp` (Composition/Decomposition) OpenType feature.
+**Bypass `LigatureSubst` on the split vowels** using glyph clones, then restore all joined consonant + vowel forms with non-ligature contextual substitutions (preserving 1-to-1 glyph count so CoreText never loses track of `េ`):
 
-1. Clone the glyph for ោ (U+17C4) → `.full` variant (identical glyph data, different glyph ID)
-2. Clone the glyph for ៅ (U+17C5) → `.full` variant (identical glyph data, different glyph ID)
-3. Add a `ccmp` SingleSubst rule for the Khmer script:
-   - ោ (U+17C4) glyph → `.full` clone
-   - ៅ (U+17C5) glyph → `.full` clone
-
-CoreText does not recognize the `.full` clones as two-part vowels (they have different glyph IDs), so it skips the internal decomposition entirely. The rest of the OpenType shaping pipeline (`psts`, `clig`, etc.) processes the clones identically to the originals since they have the same glyph data.
+1. **Clone vowel glyphs & add an empty helper glyph**:
+   - Clone `ooSignkhmer` (ោ, U+17C4) → `ooSignkhmer.full`
+   - Clone `uni17C5` (ៅ, U+17C5) → `uni17C5.full`
+   - Create a 0-width empty glyph `khmer.vowel.empty`
+2. **Substitute via `ccmp`** (`khmr` script):
+   - Add a `SingleSubst` lookup mapping `ooSignkhmer` → `ooSignkhmer.full` and `uni17C5` → `uni17C5.full` so they bypass `psts` / `LigatureSubst`.
+3. **Preserve `abvs` contextual rules**:
+   - Extend `abvs` lookahead coverage to also match `ooSignkhmer.full` so above-base mark forms (e.g. រ៉ោ, វ៉ោ) continue to work.
+4. **Restore consonant + ោ/ៅ ligature forms via `clig` (without `LigatureSubst`)**:
+   - Read the font's existing consonant + ា and consonant + ៅ ligature mappings and reproduce them using two `ChainContextSubst` + `SingleSubst` passes (`IgnoreMarks`):
+     - **Pass 1**: Replace a consonant before `ooSignkhmer.full` / `uni17C5.full` with its joined consonant+vowel glyph (preserving forms like បោ, បោះ, បៅ, etc.).
+     - **Pass 2**: Replace the trailing `ooSignkhmer.full` / `uni17C5.full` after the joined glyph with `khmer.vowel.empty`.
 
 ## Usage
 
@@ -44,21 +47,23 @@ CoreText does not recognize the `.full` clones as two-part vowels (they have dif
 pip install fonttools
 ```
 
-Edit the paths at the top of `fix_khmer_vowels.py`:
+Edit the default paths at the top of `fix_khmer_vowels.py`:
 
 ```python
 INPUT_DIR = Path.home() / "Downloads" / "Google_Sans" / "static"
 OUTPUT_DIR = Path(__file__).parent / "output"
 ```
 
-Then run:
+Then run (or pass custom input/output directories as arguments):
 
 ```bash
 python fix_khmer_vowels.py
+# or
+python fix_khmer_vowels.py /path/to/Google_Sans/static /path/to/output
 ```
+
+Patched fonts are saved as `GoogleSans-Patched*.ttf` in the output directory.
 
 ## Buy me a coffee?
 
 <img src="qr.png" alt="ABA KHQR" width="240" />
-
-https://pay.ababank.com/oRF8/6jnel5nw
