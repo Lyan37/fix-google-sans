@@ -59,4 +59,6 @@ python fix_khmer_vowels.py
 
 ## Buy me a coffee?
 
+<img src="qr.png" alt="ABA KHQR" width="240" />
+
 https://pay.ababank.com/oRF8/6jnel5nw
